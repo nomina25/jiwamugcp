@@ -2,35 +2,38 @@
   "entities": {
     "Admin": {
       "title": "Admin",
-      "description": "Administrator account info",
+      "description": "Authorized Google administrator account (no password stored)",
       "type": "object",
       "properties": {
         "email": { "type": "string" },
-        "passwordHash": { "type": "string" },
         "nama": { "type": "string" },
-        "role": { "type": "string" },
+        "role": { "type": "string", "enum": ["superadmin", "editor"] },
         "createdAt": { "type": "string" }
       },
-      "required": ["email", "passwordHash", "nama", "role"]
+      "required": ["email", "nama", "role"]
     },
     "Subscriber": {
       "title": "Subscriber",
-      "description": "Newsletter subscriber",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "email": { "type": "string" },
-        "tanggalBerlangganan": { "type": "string" }
-      },
-      "required": ["email"]
-    },
-    "TestResult": {
-      "title": "TestResult",
-      "description": "Kelekatan attachment test result",
+      "description": "Magazine WhatsApp subscriber lead (PII)",
       "type": "object",
       "properties": {
         "nama": { "type": "string" },
         "whatsapp": { "type": "string" },
+        "tanggalBerlangganan": { "type": "string" },
+        "sumber": { "type": "string" }
+      },
+      "required": ["nama", "whatsapp", "tanggalBerlangganan"]
+    },
+    "TestResult": {
+      "title": "TestResult",
+      "description": "Attachment style psychological assessment submission (PII)",
+      "type": "object",
+      "properties": {
+        "nama": { "type": "string" },
+        "whatsapp": { "type": "string" },
+        "usia": { "type": "string" },
+        "gender": { "type": "string" },
+        "kota": { "type": "string" },
         "gayaKelekatan": { "type": "string" },
         "anxietyScore": { "type": "number" },
         "avoidanceScore": { "type": "number" },
@@ -132,6 +135,7 @@
         "deskripsi": { "type": "string" },
         "format": { "type": "string" },
         "ukuran": { "type": "string" },
+        "url": { "type": "string" },
         "imageUrl": { "type": "string" }
       },
       "required": ["id", "judul"]
@@ -156,9 +160,8 @@
       "properties": {
         "id": { "type": "string" },
         "nama": { "type": "string" },
-        "gelar": { "type": "string" },
+        "pengalaman": { "type": "string" },
         "foto": { "type": "string" },
-        "whatsapp": { "type": "string" },
         "keahlian": { "type": "array" }
       },
       "required": ["id", "nama"]
@@ -182,20 +185,79 @@
         "competence": { "type": "array" }
       },
       "required": ["id", "code", "title"]
+    },
+    "Alumni": {
+      "title": "Alumni",
+      "description": "Certified alumni directory entry",
+      "type": "object",
+      "properties": {
+        "nia": { "type": "string" },
+        "nama": { "type": "string" },
+        "domisili": { "type": "string" },
+        "pelatihan": { "type": "array" }
+      },
+      "required": ["nia", "nama"]
+    },
+    "Setting": {
+      "title": "Setting",
+      "description": "Public site page configuration (layanan, tentang_kami)",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" }
+      }
+    },
+    "DokumenKhusus": {
+      "title": "DokumenKhusus",
+      "description": "Shareable special document metadata for viewer links",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "slug": { "type": "string" },
+        "judul": { "type": "string" },
+        "tipe": { "type": "string" },
+        "karakter": { "type": "string" },
+        "badge": { "type": "string" },
+        "warnaBadge": { "type": "string" },
+        "deskripsi": { "type": "string" },
+        "pdfUrl": { "type": "string" },
+        "fileSize": { "type": "string" },
+        "pageCount": { "type": "string" },
+        "penulis": { "type": "string" },
+        "organisasi": { "type": "string" },
+        "catatanAkses": { "type": "string" },
+        "isAktif": { "type": "boolean" }
+      },
+      "required": ["id", "slug", "judul"]
+    },
+    "DokumenFile": {
+      "title": "DokumenFile",
+      "description": "Chunked base64 PDF payload and metadata for special documents",
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string" },
+        "fileName": { "type": "string" },
+        "totalChunks": { "type": "number" },
+        "index": { "type": "number" },
+        "data": { "type": "string" }
+      }
     }
   },
   "firestore": {
-    "/admins/{email}": { "schema": "Admin", "description": "Admin users accounts" },
-    "/subscribers/{subId}": { "schema": "Subscriber", "description": "Newsletter email signups" },
-    "/test_results/{resultId}": { "schema": "TestResult", "description": "Psychological test scores submissions" },
+    "/admins/{email}": { "schema": "Admin", "description": "Authorized admin accounts (Google email IDs)" },
+    "/subscribers/{subId}": { "schema": "Subscriber", "description": "Magazine WhatsApp subscribers (PII)" },
+    "/test_results/{resultId}": { "schema": "TestResult", "description": "Attachment test submissions (PII)" },
     "/articles/{articleId}": { "schema": "Article", "description": "Educational articles" },
     "/videos/{videoId}": { "schema": "Video", "description": "Educational videos catalog" },
-    "/books/{bookSlug}": { "schema": "Book", "description": "Book list" },
+    "/books/{bookSlug}": { "schema": "Book", "description": "Book catalog" },
     "/magazines/{magId}": { "schema": "Magazine", "description": "Magazine catalog" },
     "/projects/{projectId}": { "schema": "Project", "description": "Crowdfunding/research program campaigns" },
     "/downloads/{downloadId}": { "schema": "Download", "description": "Free downloads index" },
-    "/trainers/{trainerId}": { "schema": "Trainer", "description": "Certification levels lecturers" },
+    "/trainers/{trainerId}": { "schema": "Trainer", "description": "Certification lecturers" },
     "/pamong/{pamongId}": { "schema": "Pamong", "description": "Professional facilitators roster" },
-    "/classes/{classId}": { "schema": "Class", "description": "Available certified course programs" }
+    "/classes/{classId}": { "schema": "Class", "description": "Certified course programs" },
+    "/alumni/{alumniId}": { "schema": "Alumni", "description": "Certified alumni directory" },
+    "/settings/{settingId}": { "schema": "Setting", "description": "Site content settings" },
+    "/dokumen_khusus/{docId}": { "schema": "DokumenKhusus", "description": "Special document links metadata" },
+    "/dokumen_files/{chunkId}": { "schema": "DokumenFile", "description": "Chunked PDF file storage (get-only public)" }
   }
 }

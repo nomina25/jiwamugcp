@@ -111,7 +111,7 @@ export interface ClassItem {
 
 export interface AdminUser {
   email: string;
-  passwordHash: string;
+  passwordHash?: string;
   nama: string;
   role: "superadmin" | "editor";
   createdAt: string;

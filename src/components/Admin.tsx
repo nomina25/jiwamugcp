@@ -5,9 +5,9 @@ import {
   BookOpen, Layers, TrendingUp, Users, Heart, Shield, UserCheck, GraduationCap, Award, Search, Mail, Copy, ExternalLink, QrCode, Upload, X, Send 
 } from "lucide-react";
 import { Buku, Proyek, Artikel, VideoItem, MajalahEdisi, ClassItem, AdminUser, Trainer, Pendamping, Alumni, UnduhanItem, DokumenKhusus } from "../types";
-import { db, auth } from "../firebase";
-import { collection, onSnapshot, doc, setDoc, deleteDoc } from "firebase/firestore";
-import { sendPasswordResetEmail } from "firebase/auth";
+import { db, auth, googleProvider, handleFirestoreError, OperationType } from "../firebase";
+import { collection, onSnapshot, doc, setDoc, deleteDoc, getDoc } from "firebase/firestore";
+import { signInWithPopup, signOut, onAuthStateChanged } from "firebase/auth";
 import { getUnsplashDirectUrl, handleImageError } from "../utils/image";
 
 interface AdminProps {
@@ -35,15 +35,6 @@ interface AdminProps {
   setAlumniList?: React.Dispatch<React.SetStateAction<any[]>>;
   layananSettings?: any;
   tentangKamiSettings?: any;
-}
-
-// Secure browser-native SHA-256 password hashing helper
-async function hashPassword(password: string): Promise<string> {
-  const msgBuffer = new TextEncoder().encode(password);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", msgBuffer);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  const hashHex = hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-  return hashHex;
 }
 
 // Utility to extract youtube video ID and get default high quality thumbnail
@@ -78,25 +69,16 @@ export default function Admin({
   layananSettings,
   tentangKamiSettings
 }: AdminProps) {
-  // Authentication & System States
+  // Authentication & System States (Firebase Auth + Google Sign-In)
   const [isAuthorized, setIsAuthorized] = useState(false);
   const [loggedInUser, setLoggedInUser] = useState<AdminUser | null>(null);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
-  const [checkingAdmins, setCheckingAdmins] = useState(true);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [unauthorizedEmail, setUnauthorizedEmail] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const [unauthorizedDomainHint, setUnauthorizedDomainHint] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-
-  // Login & Setup Fields
-  const [loginEmail, setLoginEmail] = useState("");
-  const [loginPassword, setLoginPassword] = useState("");
-  const [setupPassword, setSetupPassword] = useState("");
-  const [setupConfirmPassword, setSetupConfirmPassword] = useState("");
-
-  // Forgot Password Fields
-  const [showForgotForm, setShowForgotForm] = useState(false);
-  const [forgotEmail, setForgotEmail] = useState("");
-  const [isSendingReset, setIsSendingReset] = useState(false);
-  const [resetSuccess, setResetSuccess] = useState("");
 
   // Navigation Tab State
   const [activeTab, setActiveTab] = useState<
@@ -341,147 +323,161 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
   const [adminForm, setAdminForm] = useState<Partial<AdminUser>>({
     email: "", nama: "", role: "editor"
   });
-  const [adminPassword, setAdminPassword] = useState("");
 
-  // Subscriptions Listener for Admins
+  // Firebase Auth Session Listener (Zero-Trust: validates verified Google token against /admins/{email})
   useEffect(() => {
-    const unsubAdmins = onSnapshot(collection(db, "admins"), (snapshot) => {
-      const list = snapshot.docs.map(doc => doc.data() as AdminUser);
-      setAdminUsers(list);
-      setCheckingAdmins(false);
-    }, (err) => {
-      console.error("Error loading admin collection:", err);
-      setCheckingAdmins(false);
+    const unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+      setErrorMsg("");
+      setUnauthorizedDomainHint(false);
+
+      if (!firebaseUser || !firebaseUser.email) {
+        setIsAuthorized(false);
+        setLoggedInUser(null);
+        setUnauthorizedEmail(null);
+        setAdminUsers([]);
+        setSubscribers([]);
+        setTestResults([]);
+        setCheckingAuth(false);
+        return;
+      }
+
+      const emailLower = firebaseUser.email.toLowerCase().trim();
+      setCheckingAuth(true);
+
+      try {
+        const adminRef = doc(db, "admins", emailLower);
+        const adminSnap = await getDoc(adminRef);
+
+        if (emailLower === "pratama.dianf@gmail.com") {
+          const existingData = adminSnap.exists() ? (adminSnap.data() as AdminUser) : null;
+          const superAdmin: AdminUser = {
+            email: emailLower,
+            nama: existingData?.nama || firebaseUser.displayName || "Dian Pratama",
+            role: "superadmin",
+            createdAt: existingData?.createdAt || new Date().toISOString()
+          };
+          // Ensure Super Admin profile exists cleanly without legacy passwordHash
+          if (!existingData || existingData.passwordHash) {
+            await setDoc(adminRef, superAdmin);
+          }
+          setLoggedInUser(superAdmin);
+          setIsAuthorized(true);
+          setUnauthorizedEmail(null);
+        } else if (adminSnap.exists()) {
+          const data = adminSnap.data() as AdminUser;
+          setLoggedInUser({
+            email: data.email || emailLower,
+            nama: data.nama || firebaseUser.displayName || emailLower,
+            role: data.role === "superadmin" ? "superadmin" : "editor",
+            createdAt: data.createdAt
+          });
+          setIsAuthorized(true);
+          setUnauthorizedEmail(null);
+        } else {
+          setIsAuthorized(false);
+          setLoggedInUser(null);
+          setUnauthorizedEmail(emailLower);
+        }
+      } catch (err) {
+        console.error("Gagal memverifikasi otorisasi admin:", err);
+        setIsAuthorized(false);
+        setLoggedInUser(null);
+        setUnauthorizedEmail(emailLower);
+        setErrorMsg("Gagal memverifikasi hak akses akun ini di database. Pastikan email Anda terdaftar sebagai administrator.");
+      } finally {
+        setCheckingAuth(false);
+      }
     });
-    return () => unsubAdmins();
+
+    return () => unsubAuth();
   }, []);
 
-  // Subscribers & Test Results CRM Listeners
+  // Subscriptions Listener for Admins (Super Admin ONLY, authenticated)
   useEffect(() => {
-    if (!isAuthorized) return;
+    if (!isAuthorized || loggedInUser?.role !== "superadmin" || !auth.currentUser) {
+      setAdminUsers([]);
+      return;
+    }
+    const unsubAdmins = onSnapshot(collection(db, "admins"), (snapshot) => {
+      const list = snapshot.docs.map(d => d.data() as AdminUser);
+      setAdminUsers(list);
+    }, (err) => {
+      console.error("Error loading admin collection:", err);
+      try { handleFirestoreError(err, OperationType.LIST, "admins"); } catch { /* logged */ }
+    });
+    return () => unsubAdmins();
+  }, [isAuthorized, loggedInUser?.role]);
+
+  // Subscribers CRM Listener (Authenticated Admins ONLY)
+  useEffect(() => {
+    if (!isAuthorized || !auth.currentUser) return;
     setLoadingSubscribers(true);
     const unsub = onSnapshot(collection(db, "subscribers"), (snapshot) => {
-      const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       docs.sort((a: any, b: any) => new Date(b.tanggalBerlangganan || 0).getTime() - new Date(a.tanggalBerlangganan || 0).getTime());
       setSubscribers(docs);
       setLoadingSubscribers(false);
     }, (err) => {
       console.error("Error fetching subscribers:", err);
       setLoadingSubscribers(false);
+      try { handleFirestoreError(err, OperationType.LIST, "subscribers"); } catch { /* logged */ }
     });
     return () => unsub();
   }, [isAuthorized]);
 
+  // Test Results CRM Listener (Authenticated Admins ONLY)
   useEffect(() => {
-    if (!isAuthorized) return;
+    if (!isAuthorized || !auth.currentUser) return;
     setLoadingTestResults(true);
     const unsub = onSnapshot(collection(db, "test_results"), (snapshot) => {
-      const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
       docs.sort((a: any, b: any) => new Date(b.tanggalTes || 0).getTime() - new Date(a.tanggalTes || 0).getTime());
       setTestResults(docs);
       setLoadingTestResults(false);
     }, (err) => {
       console.error("Error fetching test results:", err);
       setLoadingTestResults(false);
+      try { handleFirestoreError(err, OperationType.LIST, "test_results"); } catch { /* logged */ }
     });
     return () => unsub();
   }, [isAuthorized]);
 
-  // Auth Submit Handlers
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // Google Sign-In Handler
+  const handleGoogleLogin = async () => {
     setErrorMsg("");
-    if (!loginEmail || !loginPassword) {
-      setErrorMsg("Email dan kata sandi wajib diisi.");
-      return;
-    }
-    const foundAdmin = adminUsers.find(a => a.email.toLowerCase() === loginEmail.toLowerCase().trim());
-    if (!foundAdmin) {
-      setErrorMsg(`Email "${loginEmail}" tidak terdaftar sebagai administrator.`);
-      return;
-    }
+    setUnauthorizedDomainHint(false);
+    setIsSigningIn(true);
     try {
-      const hashed = await hashPassword(loginPassword);
-      if (hashed === foundAdmin.passwordHash) {
-        setLoggedInUser(foundAdmin);
-        setIsAuthorized(true);
-        setErrorMsg("");
+      await signInWithPopup(auth, googleProvider);
+    } catch (err: any) {
+      console.error("Google Sign-In error:", err);
+      const code = err?.code || "";
+      if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+        setErrorMsg("Jendela login Google ditutup sebelum selesai. Silakan coba lagi.");
+      } else if (code === "auth/popup-blocked") {
+        setErrorMsg("Popup login diblokir oleh browser Anda. Mohon izinkan popup untuk situs ini lalu coba lagi.");
+      } else if (code === "auth/unauthorized-domain") {
+        setUnauthorizedDomainHint(true);
+        setErrorMsg(`Domain "${window.location.hostname}" belum terdaftar di Authorized Domains Firebase Authentication.`);
       } else {
-        setErrorMsg("Kata sandi salah. Silakan coba lagi.");
-      }
-    } catch (err) {
-      console.error(err);
-      setErrorMsg("Terjadi kesalahan sistem saat memverifikasi sandi.");
-    }
-  };
-
-  const handleResetPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg("");
-    setResetSuccess("");
-
-    const targetEmail = forgotEmail.trim().toLowerCase();
-    if (!targetEmail) {
-      setErrorMsg("Email admin wajib diisi.");
-      return;
-    }
-
-    const foundAdmin = adminUsers.find(a => a.email.toLowerCase() === targetEmail);
-    if (!foundAdmin) {
-      setErrorMsg(`Email "${targetEmail}" tidak terdaftar sebagai administrator sistem.`);
-      return;
-    }
-
-    setIsSendingReset(true);
-    try {
-      await sendPasswordResetEmail(auth, targetEmail);
-      setResetSuccess(`Tautan pemulihan kata sandi telah dikirim ke "${targetEmail}". Silakan periksa inbox / spam email Anda.`);
-      setForgotEmail("");
-    } catch (error: any) {
-      console.error("Error sending reset email:", error);
-      if (error?.code === "auth/user-not-found") {
-        setErrorMsg("Email belum terdaftar di layanan autentikasi.");
-      } else if (error?.code === "auth/too-many-requests") {
-        setErrorMsg("Terlalu banyak permintaan reset. Silakan coba beberapa saat lagi.");
-      } else {
-        setResetSuccess(`Permintaan pemulihan untuk "${targetEmail}" telah diproses. Silakan periksa email Anda.`);
+        setErrorMsg("Gagal masuk dengan Google: " + (err?.message || "Terjadi kesalahan autentikasi."));
       }
     } finally {
-      setIsSendingReset(false);
+      setIsSigningIn(false);
     }
   };
 
-  const handleSetupSuperadmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg("");
-    if (!setupPassword) {
-      setErrorMsg("Kata sandi tidak boleh kosong.");
-      return;
-    }
-    if (setupPassword.length < 6) {
-      setErrorMsg("Kata sandi harus minimal 6 karakter demi keamanan.");
-      return;
-    }
-    if (setupPassword !== setupConfirmPassword) {
-      setErrorMsg("Konfirmasi kata sandi tidak cocok.");
-      return;
-    }
+  // Secure Sign-Out Handler
+  const handleSignOut = async () => {
     try {
-      const hashed = await hashPassword(setupPassword);
-      const superAdmin: AdminUser = {
-        email: "pratama.dianf@gmail.com",
-        passwordHash: hashed,
-        nama: "Dian Pratama",
-        role: "superadmin",
-        createdAt: new Date().toISOString()
-      };
-      await setDoc(doc(db, "admins", "pratama.dianf@gmail.com"), superAdmin);
-      setLoggedInUser(superAdmin);
-      setIsAuthorized(true);
-      setErrorMsg("");
+      await signOut(auth);
     } catch (err) {
-      console.error(err);
-      setErrorMsg("Gagal melakukan inisialisasi akun superadmin.");
+      console.error("Sign out error:", err);
+    } finally {
+      setIsAuthorized(false);
+      setLoggedInUser(null);
+      setUnauthorizedEmail(null);
+      setErrorMsg("");
     }
   };
 
@@ -879,38 +875,23 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
   const handleSaveAdminUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminForm.email || !adminForm.nama) return;
-    if (!editingId && !adminPassword) {
-      alert("Kata sandi wajib ditentukan untuk admin baru.");
-      return;
-    }
 
     try {
       const emailLower = adminForm.email.toLowerCase().trim();
-      let passwordHash = "";
-
-      if (editingId) {
-        const existing = adminUsers.find(a => a.email.toLowerCase() === editingId.toLowerCase());
-        passwordHash = existing?.passwordHash || "";
-        if (adminPassword) {
-          passwordHash = await hashPassword(adminPassword);
-        }
-      } else {
-        passwordHash = await hashPassword(adminPassword);
-      }
+      const existing = adminUsers.find(a => a.email.toLowerCase() === emailLower);
 
       const updatedAdmin: AdminUser = {
         email: emailLower,
-        nama: adminForm.nama,
-        passwordHash,
-        role: adminForm.role || "editor",
-        createdAt: new Date().toISOString()
+        nama: adminForm.nama.trim(),
+        role: emailLower === "pratama.dianf@gmail.com" ? "superadmin" : (adminForm.role || "editor"),
+        createdAt: existing?.createdAt || new Date().toISOString()
       };
 
       await setDoc(doc(db, "admins", emailLower), updatedAdmin);
       resetForms();
     } catch (err) {
       console.error("Error saving admin:", err);
-      alert("Gagal mendaftarkan administrator baru: " + (err instanceof Error ? err.message : String(err)));
+      alert("Gagal menyimpan akun administrator: " + (err instanceof Error ? err.message : String(err)));
     }
   };
 
@@ -999,7 +980,6 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
     setAdminForm({
       email: "", nama: "", role: "editor"
     });
-    setAdminPassword("");
     setUnduhanForm({
       id: "", judul: "", ukuran: "1.2 MB", format: "PDF", url: "#", deskripsi: "", imageUrl: ""
     });
@@ -1065,185 +1045,112 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
         nama: item.nama,
         role: item.role
       });
-      setAdminPassword("");
     }
   };
 
-  // Auth Gate: Checking database connection
-  if (checkingAdmins) {
+  // Auth Gate: Verifying Firebase Authentication session
+  if (checkingAuth) {
     return (
       <div className="max-w-md mx-auto py-32 px-4 flex flex-col items-center justify-center">
         <div className="w-16 h-16 border-4 border-black border-t-[#8B5CF6] rounded-full animate-spin mb-4"></div>
-        <p className="font-mono text-xs font-black text-slate-800">MENGHUBUNGKAN KE FIRESTORE...</p>
+        <p className="font-mono text-xs font-black text-slate-800">MEMVERIFIKASI SESI ADMIN...</p>
       </div>
     );
   }
 
-  // Auth Gate: Welcome Dian Pratama & Setup password on empty collection
-  if (adminUsers.length === 0) {
+  // Auth Gate: Signed in with Google, but email is not whitelisted in /admins
+  if (unauthorizedEmail && !isAuthorized) {
     return (
       <div className="max-w-md mx-auto py-20 px-4">
         <div className="bg-white rounded-3xl p-8 border-4 border-black brutal-shadow">
-          <div className="inline-flex p-3 rounded-2xl bg-[#D9F99D] border-2 border-black text-black mb-4 shadow-sm">
-            <Shield className="w-6 h-6 animate-pulse" />
+          <div className="inline-flex p-3 rounded-2xl bg-red-100 border-2 border-black text-red-700 mb-4 shadow-sm">
+            <Shield className="w-6 h-6" />
           </div>
-          <h2 className="font-sans text-xl font-black text-slate-900 mb-2">Aktivasi CMS Jiwamu</h2>
-          <p className="text-xs text-slate-700 leading-relaxed font-semibold mb-6">
-            Halo <strong className="text-[#8B5CF6]">Dian Pratama</strong>! Sistem mendeteksi CMS ini diluncurkan untuk pertama kalinya. Tentukan kata sandi aman Anda untuk email <strong className="font-mono text-[#FF71CF]">pratama.dianf@gmail.com</strong> agar dapat masuk ke konsol admin dan melakukan manajemen konten secara aman.
+          <h2 className="font-sans text-xl font-black text-slate-900 mb-2">Akses Ditolak</h2>
+          <p className="text-xs text-slate-700 font-semibold leading-relaxed mb-4">
+            Akun Google <span className="font-mono font-black text-red-600 bg-red-50 px-1.5 py-0.5 rounded border border-red-200">{unauthorizedEmail}</span> belum terdaftar sebagai Administrator CMS Jiwamu.
           </p>
-
-          <form onSubmit={handleSetupSuperadmin} className="space-y-4">
-            <div>
-              <label className="block text-xxs font-mono uppercase font-black text-slate-500 mb-1">Dian's Email (Super Admin)</label>
-              <input
-                type="text"
-                disabled
-                value="pratama.dianf@gmail.com"
-                className="w-full px-4 py-2.5 border-2 border-black bg-slate-100 rounded-xl font-mono text-xs font-bold text-slate-500 outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Buat Kata Sandi Baru</label>
-              <input
-                type="password"
-                placeholder="Minimal 6 karakter"
-                value={setupPassword}
-                onChange={(e) => setSetupPassword(e.target.value)}
-                className="w-full px-4 py-2.5 border-2 border-black rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#8B5CF6] font-mono font-bold shadow-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Konfirmasi Kata Sandi</label>
-              <input
-                type="password"
-                placeholder="Masukkan ulang kata sandi"
-                value={setupConfirmPassword}
-                onChange={(e) => setSetupConfirmPassword(e.target.value)}
-                className="w-full px-4 py-2.5 border-2 border-black rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#8B5CF6] font-mono font-bold shadow-sm"
-              />
-            </div>
-            {errorMsg && <p className="text-xs text-red-600 font-black">{errorMsg}</p>}
+          <p className="text-xs text-slate-600 font-medium leading-relaxed mb-6">
+            Hubungi Super Admin untuk mendaftarkan email Google Anda, atau keluar untuk masuk dengan akun Google admin lainnya.
+          </p>
+          {errorMsg && (
+            <p className="text-xs text-red-600 font-bold bg-red-50 p-3 rounded-xl border-2 border-red-300 mb-4">{errorMsg}</p>
+          )}
+          <div className="flex gap-3">
             <button
-              type="submit"
-              className="w-full py-3 bg-[#D9F99D] text-black border-2 border-black rounded-xl font-black transition-all text-xs cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none hover:bg-[#8B5CF6] hover:text-white"
+              type="button"
+              onClick={handleSignOut}
+              className="flex-1 py-3 bg-[#FFD600] text-black border-2 border-black rounded-xl font-black text-xs cursor-pointer shadow-sm active:translate-y-0.5 hover:bg-black hover:text-white transition-all"
             >
-              Simpan & Aktifkan Super Admin
+              Keluar & Ganti Akun Google
             </button>
-          </form>
+          </div>
         </div>
       </div>
     );
   }
 
-  // Auth Gate: Regular Secure Sign-In Screen
+  // Auth Gate: Verified Firebase Google Sign-In Screen
   if (!isAuthorized || !loggedInUser) {
-    if (showForgotForm) {
-      return (
-        <div className="max-w-md mx-auto py-20 px-4 animate-fade-in">
-          <div className="bg-white rounded-3xl p-8 border-4 border-black brutal-shadow">
-            <div className="inline-flex p-3 rounded-2xl bg-[#F0ABFC] border-2 border-black text-black mb-4 shadow-sm">
-              <Mail className="w-6 h-6" />
-            </div>
-            <h2 className="font-sans text-xl font-black text-slate-900 mb-1">Pemulihan Kata Sandi</h2>
-            <p className="text-xs text-slate-600 font-medium mb-6 leading-relaxed">
-              Masukkan email administrator Anda. Tautan pemulihan kata sandi resmi dan aman akan dikirimkan langsung ke inbox email Anda.
-            </p>
-
-            <form onSubmit={handleResetPassword} className="space-y-4">
-              <div>
-                <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Email Administrator</label>
-                <input
-                  type="email"
-                  required
-                  placeholder="admin@jiwamu.com"
-                  value={forgotEmail}
-                  onChange={(e) => setForgotEmail(e.target.value)}
-                  className="w-full px-4 py-2.5 border-2 border-black rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#8B5CF6] font-mono font-bold shadow-sm"
-                />
-              </div>
-
-              {errorMsg && <p className="text-xs text-red-600 font-bold bg-red-50 p-2.5 rounded-lg border border-red-200">{errorMsg}</p>}
-              {resetSuccess && <p className="text-xs text-emerald-700 font-bold bg-emerald-50 p-2.5 rounded-lg border border-emerald-200">{resetSuccess}</p>}
-
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowForgotForm(false);
-                    setErrorMsg("");
-                    setResetSuccess("");
-                  }}
-                  className="w-1/2 py-2.5 bg-white text-black border-2 border-black rounded-xl font-black transition-all text-xs cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none hover:bg-slate-100"
-                >
-                  Kembali
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSendingReset}
-                  className="w-1/2 py-2.5 bg-[#8B5CF6] text-white border-2 border-black rounded-xl font-black transition-all text-xs cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none hover:bg-[#FF71CF] hover:text-black disabled:opacity-50"
-                >
-                  {isSendingReset ? "Mengirim..." : "Kirim Tautan"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      );
-    }
-
     return (
       <div className="max-w-md mx-auto py-20 px-4">
         <div className="bg-white rounded-3xl p-8 border-4 border-black brutal-shadow">
-          <div className="inline-flex p-3 rounded-2xl bg-[#FFD600] border-2 border-black text-black mb-4 shadow-sm">
-            <Lock className="w-6 h-6" />
+          <div className="flex items-center justify-between mb-4">
+            <div className="inline-flex p-3 rounded-2xl bg-[#FFD600] border-2 border-black text-black shadow-sm">
+              <Lock className="w-6 h-6" />
+            </div>
+            <span className="text-[10px] font-mono font-black uppercase bg-[#D9F99D] text-black px-2.5 py-1 rounded-full border-2 border-black">
+              Verified Auth
+            </span>
           </div>
-          <h2 className="font-sans text-xl font-black text-slate-900 mb-1">CMS Sign In</h2>
-          <p className="text-xs text-slate-600 font-semibold mb-6">
-            Masuk dengan kredensial administrator terdaftar Anda untuk melanjutkan.
+
+          <h2 className="font-sans text-2xl font-black text-slate-900 mb-1.5">CMS Admin Jiwamu</h2>
+          <p className="text-xs text-slate-600 font-semibold leading-relaxed mb-6">
+            Masuk menggunakan akun <strong className="text-slate-900">Google</strong> yang telah terdaftar sebagai Administrator. Data pelanggan dan hasil tes dilindungi verifikasi server Firebase.
           </p>
 
-          <form onSubmit={handleAdminLogin} className="space-y-4">
-            <div>
-              <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Email Admin</label>
-              <input
-                type="email"
-                placeholder="admin@jiwamu.com"
-                value={loginEmail}
-                onChange={(e) => setLoginEmail(e.target.value)}
-                className="w-full px-4 py-2.5 border-2 border-black rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#8B5CF6] font-mono font-bold shadow-sm"
-              />
+          {errorMsg && (
+            <div className="mb-4 p-3.5 rounded-xl bg-red-50 border-2 border-red-400 text-xs text-red-700 font-bold space-y-2">
+              <p>{errorMsg}</p>
+              {unauthorizedDomainHint && (
+                <div className="pt-1 border-t border-red-200 text-[11px] font-semibold text-slate-700 space-y-1">
+                  <p>
+                    Tambahkan <span className="font-mono font-black text-slate-900">{window.location.hostname}</span> di Firebase Console &rarr; Authentication &rarr; Settings &rarr; Authorized domains.
+                  </p>
+                  <a
+                    href="https://console.firebase.google.com/project/project-96ff19b9-b12e-4485-a7b/authentication/settings"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[#8B5CF6] underline font-black"
+                  >
+                    Buka Pengaturan Firebase Auth <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
             </div>
-            <div>
-              <div className="flex justify-between items-center mb-1">
-                <label className="block text-xxs font-mono uppercase font-black text-slate-700">Kata Sandi</label>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowForgotForm(true);
-                    setErrorMsg("");
-                    setResetSuccess("");
-                  }}
-                  className="text-xxs font-black text-[#8B5CF6] hover:underline cursor-pointer"
-                >
-                  Lupa Kata Sandi?
-                </button>
-              </div>
-              <input
-                type="password"
-                placeholder="Masukkan kata sandi"
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                className="w-full px-4 py-2.5 border-2 border-black rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-[#8B5CF6] font-mono font-bold shadow-sm"
-              />
-            </div>
-            {errorMsg && <p className="text-xs text-red-600 font-black">{errorMsg}</p>}
-            <button
-              type="submit"
-              className="w-full py-3 bg-[#8B5CF6] text-white border-2 border-black rounded-xl font-black transition-all text-xs cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none hover:bg-[#FF71CF] hover:text-black"
-            >
-              Masuk Konsol Admin
-            </button>
-          </form>
+          )}
+
+          <button
+            type="button"
+            onClick={handleGoogleLogin}
+            disabled={isSigningIn}
+            className="w-full py-3.5 px-4 bg-[#8B5CF6] text-white border-2 border-black rounded-xl font-black transition-all text-xs cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none hover:bg-[#FF71CF] hover:text-black disabled:opacity-50 flex items-center justify-center gap-2.5"
+          >
+            <svg className="w-4 h-4 bg-white rounded-full p-0.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z" />
+              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z" />
+              <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z" />
+              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z" />
+            </svg>
+            <span>{isSigningIn ? "Menghubungkan ke Google..." : "Masuk dengan Akun Google"}</span>
+          </button>
+
+          <div className="mt-6 pt-4 border-t-2 border-dashed border-slate-200 flex items-start gap-2.5 text-[11px] text-slate-500 font-semibold">
+            <Shield className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <span>
+              Autentikasi tanpa kata sandi lokal. Hanya email Google yang didaftarkan oleh Super Admin yang memperoleh izin baca/tulis database.
+            </span>
+          </div>
         </div>
       </div>
     );
@@ -1279,10 +1186,7 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
         </div>
         <div className="flex gap-2">
           <button
-            onClick={() => {
-              setIsAuthorized(false);
-              setLoggedInUser(null);
-            }}
+            onClick={handleSignOut}
             className="px-4 py-2 bg-white border-2 border-black text-black text-xs font-black rounded-xl hover:bg-[#FF71CF] transition-all cursor-pointer shadow-sm active:translate-y-0.5 active:shadow-none"
           >
             Keluar (Lock)
@@ -2193,12 +2097,12 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
           {activeTab === "admin_mgmt" && loggedInUser.role === "superadmin" && (
             <form onSubmit={handleSaveAdminUser} className="space-y-4">
               <div>
-                <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Email Administrator</label>
+                <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">Email Akun Google Administrator</label>
                 <input
                   type="email"
                   required
                   disabled={!!editingId}
-                  placeholder="e.g. dian@jiwamu.com"
+                  placeholder="e.g. tim.editor@gmail.com"
                   value={adminForm.email || ""}
                   onChange={(e) => setAdminForm({ ...adminForm, email: e.target.value })}
                   className="w-full px-3 py-2 border-2 border-black rounded-xl text-xs font-bold font-mono outline-none disabled:bg-slate-100 disabled:text-slate-400"
@@ -2210,7 +2114,7 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
                 <input
                   type="text"
                   required
-                  placeholder="Dian Pratama"
+                  placeholder="Nama Lengkap Admin / Editor"
                   value={adminForm.nama || ""}
                   onChange={(e) => setAdminForm({ ...adminForm, nama: e.target.value })}
                   className="w-full px-3 py-2 border-2 border-black rounded-xl text-xs font-bold outline-none"
@@ -2225,34 +2129,24 @@ Jiwamu juga menjadi bagian integral dari Pusat Usaha dan Kaderisasi Perkumpulan 
                   onChange={(e) => setAdminForm({ ...adminForm, role: e.target.value as any })}
                   className="w-full px-3 py-2 border-2 border-black rounded-xl text-xs font-bold outline-none bg-white disabled:bg-slate-100"
                 >
-                  <option value="editor">Editor (Hanya update konten)</option>
-                  <option value="superadmin">Super Admin (Akses Penuh / CRM)</option>
+                  <option value="editor">Editor (Kelola konten & baca CRM)</option>
+                  <option value="superadmin">Super Admin (Akses Penuh, Hapus CRM & Kelola Admin)</option>
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xxs font-mono uppercase font-black text-slate-700 mb-1">
-                  {editingId ? "Ganti Kata Sandi (Kosongkan jika tetap)" : "Tentukan Kata Sandi"}
-                </label>
-                <input
-                  type="password"
-                  required={!editingId}
-                  placeholder={editingId ? "Ganti sandi baru..." : "Masukkan kata sandi..."}
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  className="w-full px-3 py-2 border-2 border-black rounded-xl text-xs font-bold outline-none font-mono"
-                />
+              <div className="p-3 bg-emerald-50 border-2 border-black rounded-xl text-[11px] text-slate-700 font-semibold leading-relaxed">
+                Admin/Editor cukup menekan tombol <strong>Masuk dengan Akun Google</strong> menggunakan email yang didaftarkan di atas. Tidak perlu membuat atau membagikan kata sandi terpisah.
               </div>
 
               <div className="flex gap-2 pt-2">
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 bg-purple-600 text-white border-2 border-black rounded-xl font-black text-xs shadow-sm hover:bg-black hover:text-white"
+                  className="flex-1 py-2.5 bg-purple-600 text-white border-2 border-black rounded-xl font-black text-xs shadow-sm hover:bg-black hover:text-white cursor-pointer"
                 >
                   {editingId ? "Perbarui Akun Admin" : "Daftarkan Admin Baru"}
                 </button>
                 {editingId && (
-                  <button type="button" onClick={resetForms} className="px-4 py-2 bg-white border-2 border-black text-black rounded-xl text-xs font-black">
+                  <button type="button" onClick={resetForms} className="px-4 py-2 bg-white border-2 border-black text-black rounded-xl text-xs font-black cursor-pointer">
                     Batal
                   </button>
                 )}

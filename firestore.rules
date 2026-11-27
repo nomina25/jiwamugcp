@@ -1,84 +1,225 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Admins Collection
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: admins/{email}
+    //   - email (string, required), nama (string, required),
+    //     role ('superadmin' | 'editor', required), createdAt (string, optional)
+    //   - Access: Own doc readable by signed-in user; full read/write by Super Admin only.
+    //
+    // Collection: test_results/{resultId} [PII: nama, whatsapp, usia, gender, kota]
+    //   - Public create ONLY (strict schema & size validated);
+    //     Admin read ONLY; Super Admin delete ONLY; no public update/read.
+    //
+    // Collection: subscribers/{subId} [PII: nama, whatsapp]
+    //   - Public create ONLY (strict schema & size validated);
+    //     Admin read ONLY; Super Admin delete ONLY; no public update/read.
+    //
+    // Public Read-Only Catalog Collections (Admin write ONLY):
+    //   articles, videos, books, magazines, projects, downloads,
+    //   trainers, pamong, classes, alumni, settings, dokumen_khusus
+    //
+    // Collection: dokumen_files/{chunkId}
+    //   - Public get (single chunk/meta fetch by known slug) ONLY;
+    //     list & write restricted to authenticated Admins.
+    // ===============================================================
+
+    // Default Deny Everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // Core Helpers
+    // ---------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isValidFlexibleId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && !id.matches('.*(/|\\.\\.).*');
+    }
+
+    function isValidEmailId(email) {
+      return email is string && email.size() >= 5 && email.size() <= 128 &&
+        email.matches('^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.token.email is string &&
+        request.auth.token.email_verified == true;
+    }
+
+    function authEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isPrimarySuperAdmin() {
+      return isSignedIn() && authEmail() == 'pratama.dianf@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isPrimarySuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(authEmail())) &&
+        get(/databases/$(database)/documents/admins/$(authEmail())).data.role == 'superadmin'
+      );
+    }
+
+    function isAdmin() {
+      return isPrimarySuperAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(authEmail())) &&
+        get(/databases/$(database)/documents/admins/$(authEmail())).data.role in ['superadmin', 'editor']
+      );
+    }
+
+    // ---------------------------------------------------------------
+    // Schema Validators
+    // ---------------------------------------------------------------
+    function isValidAdmin(emailId) {
+      let data = incoming();
+      return data.keys().hasOnly(['email', 'nama', 'role', 'createdAt']) &&
+        data.keys().hasAll(['email', 'nama', 'role']) &&
+        data.email is string && data.email == emailId &&
+        data.nama is string && data.nama.size() >= 1 && data.nama.size() <= 120 &&
+        data.role in ['superadmin', 'editor'] &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64));
+    }
+
+    function isValidTestResult() {
+      let data = incoming();
+      return data.keys().hasOnly([
+          'nama', 'whatsapp', 'usia', 'gender', 'kota',
+          'gayaKelekatan', 'anxietyScore', 'avoidanceScore', 'tanggalTes'
+        ]) &&
+        data.keys().hasAll(['nama', 'whatsapp', 'gayaKelekatan', 'anxietyScore', 'avoidanceScore', 'tanggalTes']) &&
+        data.nama is string && data.nama.size() >= 1 && data.nama.size() <= 120 &&
+        data.whatsapp is string && data.whatsapp.size() >= 6 && data.whatsapp.size() <= 30 &&
+        (!('usia' in data) || (data.usia is number && data.usia >= 0 && data.usia <= 150) || (data.usia is string && data.usia.size() <= 30)) &&
+        (!('gender' in data) || (data.gender is string && data.gender.size() <= 60)) &&
+        (!('kota' in data) || (data.kota is string && data.kota.size() <= 100)) &&
+        data.gayaKelekatan is string && data.gayaKelekatan.size() >= 1 && data.gayaKelekatan.size() <= 120 &&
+        data.anxietyScore is number && data.anxietyScore >= 0 && data.anxietyScore <= 10 &&
+        data.avoidanceScore is number && data.avoidanceScore >= 0 && data.avoidanceScore <= 10 &&
+        data.tanggalTes is string && data.tanggalTes.size() >= 8 && data.tanggalTes.size() <= 64;
+    }
+
+    function isValidSubscriber() {
+      let data = incoming();
+      return data.keys().hasOnly(['nama', 'whatsapp', 'tanggalBerlangganan', 'sumber']) &&
+        data.keys().hasAll(['nama', 'whatsapp', 'tanggalBerlangganan']) &&
+        data.nama is string && data.nama.size() >= 1 && data.nama.size() <= 120 &&
+        data.whatsapp is string && data.whatsapp.size() >= 6 && data.whatsapp.size() <= 30 &&
+        data.tanggalBerlangganan is string && data.tanggalBerlangganan.size() >= 8 && data.tanggalBerlangganan.size() <= 64 &&
+        (!('sumber' in data) || (data.sumber is string && data.sumber.size() <= 100));
+    }
+
+    // ---------------------------------------------------------------
+    // 1. Admins Collection (Strict Role Management)
+    // ---------------------------------------------------------------
     match /admins/{email} {
-      allow read, write: if true;
+      allow get: if isSignedIn() && (authEmail() == email || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidEmailId(email) && isSuperAdmin() && isValidAdmin(email);
+      allow delete: if isSuperAdmin() && email != 'pratama.dianf@gmail.com' && email != authEmail();
     }
-    
-    // Test Results Collection
+
+    // ---------------------------------------------------------------
+    // 2. PII Collections (Public Create-Only, Admin Read-Only, Super Admin Delete)
+    // ---------------------------------------------------------------
     match /test_results/{resultId} {
-      allow read, write: if true;
+      allow read: if isAdmin();
+      allow create: if isValidId(resultId) && isValidTestResult();
+      allow update: if false;
+      allow delete: if isSuperAdmin();
     }
-    
-    // Subscribers Collection
+
     match /subscribers/{subId} {
-      allow read, write: if true;
+      allow read: if isAdmin();
+      allow create: if isValidId(subId) && isValidSubscriber();
+      allow update: if false;
+      allow delete: if isSuperAdmin();
     }
-    
-    // Articles Collection
+
+    // ---------------------------------------------------------------
+    // 3. Public Catalog Collections (Public Read, Admin Write Only)
+    // ---------------------------------------------------------------
     match /articles/{articleId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(articleId) && isAdmin();
     }
-    
-    // Videos Collection
+
     match /videos/{videoId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(videoId) && isAdmin();
     }
-    
-    // Books Collection
+
     match /books/{bookSlug} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(bookSlug) && isAdmin();
     }
-    
-    // Magazines Collection
+
     match /magazines/{magId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(magId) && isAdmin();
     }
-    
-    // Projects Collection
+
     match /projects/{projectId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(projectId) && isAdmin();
     }
-    
-    // Downloads Collection
+
     match /downloads/{downloadId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(downloadId) && isAdmin();
     }
-    
-    // Trainers Collection
+
     match /trainers/{trainerId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(trainerId) && isAdmin();
     }
-    
-    // Pamong Collection
+
     match /pamong/{pamongId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(pamongId) && isAdmin();
     }
-    
-    // Classes Collection
+
     match /classes/{classId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(classId) && isAdmin();
     }
 
-    // Alumni Collection
     match /alumni/{alumniId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(alumniId) && isAdmin();
     }
 
-    // Settings Collection
     match /settings/{settingId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(settingId) && isAdmin();
     }
 
-    // Dokumen Khusus / Special Documents Collection
     match /dokumen_khusus/{docId} {
-      allow read, write: if true;
+      allow read: if true;
+      allow write: if isValidFlexibleId(docId) && isAdmin();
     }
 
-    // Dokumen Files / Chunked PDF Storage Collection
+    // ---------------------------------------------------------------
+    // 4. Chunked PDF Storage (Public single-doc get by slug, Admin list/write)
+    // ---------------------------------------------------------------
     match /dokumen_files/{chunkId} {
-      allow read, write: if true;
+      allow get: if isValidId(chunkId);
+      allow list: if isAdmin();
+      allow write: if isValidId(chunkId) && isAdmin();
     }
   }
 }

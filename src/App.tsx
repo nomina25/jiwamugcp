@@ -21,7 +21,7 @@ import { initialArtikelList, initialVideoList, initialUnduhanList } from "./data
 import { initialPendampingList } from "./data/layanan";
 import { initialDokumenKhususList } from "./data/dokumenKhusus";
 import { db } from "./firebase";
-import { collection, onSnapshot, doc, setDoc } from "firebase/firestore";
+import { collection, onSnapshot, doc } from "firebase/firestore";
 import { Play, X } from "lucide-react";
 import { getUnsplashDirectUrl, handleImageError } from "./utils/image";
 
@@ -261,17 +261,13 @@ export default function App() {
     }
   }, [currentHash, shouldSyncCatalog]);
 
-  // Synchronize Firestore Database with real-time listeners and self-healing seeds
+  // Synchronize Firestore Database with read-only public listeners (static initial data acts as fallback if empty)
   useEffect(() => {
     if (!shouldSyncCatalog) return;
 
     // 1. Articles Sync
     const unsubArticles = onSnapshot(collection(db, "articles"), (snap) => {
-      if (snap.empty) {
-        initialArtikelList.forEach(item => {
-          setDoc(doc(db, "articles", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as Artikel);
         setArtikelList(list);
       }
@@ -281,11 +277,7 @@ export default function App() {
 
     // 2. Videos Sync
     const unsubVideos = onSnapshot(collection(db, "videos"), (snap) => {
-      if (snap.empty) {
-        initialVideoList.forEach(item => {
-          setDoc(doc(db, "videos", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as VideoItem);
         setVideoList(list);
       }
@@ -295,11 +287,7 @@ export default function App() {
 
     // 3. Books Sync
     const unsubBooks = onSnapshot(collection(db, "books"), (snap) => {
-      if (snap.empty) {
-        initialBukuList.forEach(item => {
-          setDoc(doc(db, "books", item.slug), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as Buku);
         setBukuList(list);
       }
@@ -309,11 +297,7 @@ export default function App() {
 
     // 4. Magazines Sync
     const unsubMagazines = onSnapshot(collection(db, "magazines"), (snap) => {
-      if (snap.empty) {
-        initialMajalahList.forEach(item => {
-          setDoc(doc(db, "magazines", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => {
           const m = d.data() as MajalahEdisi;
           const fallbackSlug = m.slug || (m.nomor ? m.nomor.toLowerCase().replace(/[^a-z0-9]/g, "") : m.id.toLowerCase().replace(/[^a-z0-9]/g, "-"));
@@ -322,12 +306,6 @@ export default function App() {
             slug: fallbackSlug
           };
         });
-
-        // Seed initial editions (like August 2026 / Ed. 23-2026) if not present
-        if (!list.some(m => m.id === "Ed. 23-2026" || m.slug === "edisi1")) {
-          setDoc(doc(db, "magazines", initialMajalahList[0].id), initialMajalahList[0]).catch(() => {});
-        }
-
         setMajalahList(list);
       }
     }, (err) => {
@@ -336,11 +314,7 @@ export default function App() {
 
     // 5. Projects Sync
     const unsubProjects = onSnapshot(collection(db, "projects"), (snap) => {
-      if (snap.empty) {
-        initialProyekList.forEach(item => {
-          setDoc(doc(db, "projects", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as Proyek);
         setProyekList(list);
       }
@@ -350,11 +324,7 @@ export default function App() {
 
     // 6. Downloads Sync
     const unsubDownloads = onSnapshot(collection(db, "downloads"), (snap) => {
-      if (snap.empty) {
-        initialUnduhanList.forEach(item => {
-          setDoc(doc(db, "downloads", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as UnduhanItem);
         setUnduhanList(list);
       }
@@ -363,18 +333,8 @@ export default function App() {
     });
 
     // 7. Trainers Sync
-    const defaultTrainers: Trainer[] = [
-      { id: "tr-01", nama: "Fakhrun Siraj, CABP", gelar: "CABP", pengalaman: "Berpengalaman 10+ tahun", foto: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?q=80&w=300&auto=format&fit=crop" },
-      { id: "tr-02", nama: "Cin Hapsari Tomoidjojo, CABP", gelar: "CABP", pengalaman: "Berpengalaman 10+ tahun", foto: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=300&auto=format&fit=crop" },
-      { id: "tr-03", nama: "Muhammad Syibbli Z., CABP", gelar: "CABP", pengalaman: "Berpengalaman 10+ tahun", foto: "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?q=80&w=300&auto=format&fit=crop" },
-      { id: "tr-04", nama: "Juan Lee (Yen), CABP", gelar: "CABP", pengalaman: "Berpengalaman 10+ tahun", foto: "https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?q=80&w=300&auto=format&fit=crop" }
-    ];
     const unsubTrainers = onSnapshot(collection(db, "trainers"), (snap) => {
-      if (snap.empty) {
-        defaultTrainers.forEach(item => {
-          setDoc(doc(db, "trainers", item.id || `tr-${Date.now()}`), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as Trainer);
         setTrainersList(list);
       }
@@ -384,12 +344,7 @@ export default function App() {
 
     // 8. Pamong Sync
     const unsubPamong = onSnapshot(collection(db, "pamong"), (snap) => {
-      if (snap.empty) {
-        initialPendampingList.forEach((item, idx) => {
-          const id = `pmg-${100 + idx}`;
-          setDoc(doc(db, "pamong", id), { ...item, id }).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as Pendamping);
         setPamongList(list);
       }
@@ -399,11 +354,7 @@ export default function App() {
 
     // 9. Classes Sync
     const unsubClasses = onSnapshot(collection(db, "classes"), (snap) => {
-      if (snap.empty) {
-        defaultClasses.forEach(item => {
-          setDoc(doc(db, "classes", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data());
         setClassesList(list);
       }
@@ -413,11 +364,7 @@ export default function App() {
 
     // 10. Alumni Sync
     const unsubAlumni = onSnapshot(collection(db, "alumni"), (snap) => {
-      if (snap.empty) {
-        initialAlumniList.forEach(item => {
-          setDoc(doc(db, "alumni", item.nia), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as AlumniType);
         setAlumniList(list);
       }
@@ -449,11 +396,7 @@ export default function App() {
 
     // 13. Dokumen Khusus Sync (Special Unlisted Documents)
     const unsubDokumenKhusus = onSnapshot(collection(db, "dokumen_khusus"), (snap) => {
-      if (snap.empty) {
-        initialDokumenKhususList.forEach(item => {
-          setDoc(doc(db, "dokumen_khusus", item.id), item).catch(() => {});
-        });
-      } else {
+      if (!snap.empty) {
         const list = snap.docs.map(d => d.data() as DokumenKhusus);
         setDokumenKhususList(list);
       }
